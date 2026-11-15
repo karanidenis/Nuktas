@@ -159,7 +159,7 @@ async function assessAndStore({
   }
   const satsInput = toSatsInput(patient, merged);
 
-  const result = sats.assess(satsInput, { clinicalSigns });
+  const result = sats.assess(satsInput, { clinicalSigns, chiefComplaint });
   const dept = await resolveDepartment(clinicId, departmentHint, result.urgency);
 
   const evidence = {
@@ -169,6 +169,7 @@ async function assessAndStore({
     vitals: satsInput,
     tews: result.tews,
     clinical_signs: result.clinical_signs,
+    complaint_safety_signals: result.complaint_safety_signals,
     chief_complaint: chiefComplaint,
     reason,
   };
@@ -284,6 +285,29 @@ const VITALS_SCHEMA = z.object({
   height_cm: z.number().optional(),
   notes: z.string().optional(),
 });
+
+const OBLIGATION_DRAFT_SCHEMA = z.object({
+  kind: z.enum(['follow_up', 'medication', 'observation', 'lab', 'referral', 'check_in']),
+  title: z.string().min(3),
+  instructions: z.string().optional(),
+  owner_name: z.string().optional(),
+  due_at: z.string().datetime().optional(),
+  priority: z.enum(['routine', 'important', 'urgent']).optional(),
+  reminder_channel: z.enum(['sms', 'voice', 'whatsapp']).optional(),
+  reminder_message: z.string().max(320).optional(),
+});
+
+function classifyContinuityUpdate(message) {
+  const text = String(message || '').trim();
+  const redFlag = [/short(ness)? of breath/i, /cannot breathe/i, /chest (pain|tightness)/i,
+    /faint(ed|ing)?/i, /unconscious/i, /severe bleeding/i, /getting worse/i, /worsen(ing|ed)?/i]
+    .some((pattern) => pattern.test(text));
+  if (redFlag) return { classification: 'red_flag', red_flag: true, next_status: 'needs_review' };
+  if (/\b(done|attended|completed|collected|received|yes|okay|ok)\b/i.test(text)) return { classification: 'acknowledgement', red_flag: false, next_status: 'waiting_provider' };
+  if (/\b(missed|cannot attend|can't attend|did not go|unable to attend)\b/i.test(text)) return { classification: 'missed', red_flag: false, next_status: 'needs_review' };
+  if (/\?|\b(what|when|where|how|can i|should i)\b/i.test(text)) return { classification: 'question', red_flag: false, next_status: 'needs_review' };
+  return { classification: 'unknown', red_flag: false, next_status: 'waiting_provider' };
+}
 
 function register(server, name, config, handler) {
   // Tolerate SDK version drift (`registerTool` in newer releases, `tool` in older).
@@ -519,6 +543,7 @@ function registerTools(server, opts = {}) {
       tews_score: assessment.tews_score,
       tews_breakdown: result.tews.breakdown,
       clinical_signs: result.clinical_signs,
+      complaint_safety_signals: result.complaint_safety_signals,
       recommended_urgency: assessment.recommended_urgency,
       sats_colour: assessment.sats_colour,
       target_minutes: assessment.target_minutes,
@@ -746,6 +771,166 @@ function registerTools(server, opts = {}) {
       approved_by_role: approval.decided_by_role,
       applied_at: new Date().toISOString(),
     });
+  }));
+
+  // ── 9. list_care_obligations (read) ───────────────────────────────────────
+  register(server, 'list_care_obligations', {
+    title: 'List continuity-of-care obligations',
+    description:
+      'Return the clinic continuity board: owned post-discharge tasks, due dates, reminder state, patient updates and completion evidence. Read-only and clinic-scoped.',
+    inputSchema: {
+      clinic_id: z.string(),
+      status: z.enum(['draft', 'scheduled', 'waiting_patient', 'waiting_provider', 'needs_review', 'completed']).optional(),
+      patient_id: z.string().optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+    },
+  }, wrap('list_care_obligations', async ({ clinic_id, status, patient_id, limit }) => {
+    await getClinicScope(clinic_id);
+    const params = [clinic_id];
+    let where = `o.clinic_id=$1 AND o.status <> 'cancelled'`;
+    if (status) { params.push(status); where += ` AND o.status=$${params.length}`; }
+    if (patient_id) { await getPatientInClinic(patient_id, clinic_id); params.push(patient_id); where += ` AND o.patient_id=$${params.length}`; }
+    params.push(limit || 50);
+    const { rows } = await db.query(
+      `SELECT o.id,o.plan_id,o.patient_id,o.kind,o.title,o.instructions,o.owner_name,o.due_at,o.priority,o.status,
+              o.reminder_channel,o.reminder_status,o.reminder_sent_at,o.completion_evidence,o.completed_at,o.fhir_reference,
+              p.name AS patient_name,cp.summary AS plan_summary,
+              COALESCE((SELECT jsonb_agg(u ORDER BY u.inserted_at DESC) FROM
+                (SELECT message,classification,red_flag,inserted_at FROM patient_updates WHERE obligation_id=o.id ORDER BY inserted_at DESC LIMIT 3) u), '[]'::jsonb) AS patient_updates
+         FROM care_obligations o JOIN continuity_plans cp ON cp.id=o.plan_id JOIN patients p ON p.id=o.patient_id
+        WHERE ${where} ORDER BY CASE o.status WHEN 'needs_review' THEN 0 ELSE 1 END,o.due_at NULLS LAST LIMIT $${params.length}`,
+      params
+    );
+    return textResult({ clinic_id, count: rows.length, obligations: rows });
+  }));
+
+  // ── 10. draft_followup_plan (draft only) ──────────────────────────────────
+  register(server, 'draft_followup_plan', {
+    title: 'Draft a follow-up plan',
+    description:
+      'Create a DRAFT continuity plan and structured obligations for clinician review. This never activates a plan, sends a message or changes clinical care.',
+    inputSchema: {
+      clinic_id: z.string(),
+      patient_id: z.string(),
+      queue_entry_id: z.string().optional(),
+      summary: z.string().min(5),
+      discharge_instructions: z.string().optional(),
+      obligations: z.array(OBLIGATION_DRAFT_SCHEMA).min(1).max(12),
+      actor: ACTOR_SCHEMA,
+      run_id: z.string().optional(),
+    },
+  }, wrap('draft_followup_plan', async ({ clinic_id, patient_id, queue_entry_id, summary, discharge_instructions, obligations, actor, run_id }) => {
+    await getClinicScope(clinic_id); await getPatientInClinic(patient_id, clinic_id);
+    if (queue_entry_id) await getEntryInClinic(queue_entry_id, clinic_id);
+    const a = actorOf(actor); const client = await db.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const plan = (await client.query(
+        `INSERT INTO continuity_plans (clinic_id,patient_id,queue_entry_id,status,summary,discharge_instructions,created_by,created_by_name)
+         VALUES ($1,$2,$3,'draft',$4,$5,$6,$7) RETURNING *`,
+        [clinic_id, patient_id, queue_entry_id || null, summary, discharge_instructions || null, a.type === 'user' ? a.id : null, a.name]
+      )).rows[0];
+      const created = [];
+      for (const item of obligations) {
+        const row = (await client.query(
+          `INSERT INTO care_obligations
+             (plan_id,clinic_id,patient_id,kind,title,instructions,owner_name,due_at,priority,status,reminder_channel,reminder_message,reminder_status)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'draft',$10,$11,$12) RETURNING *`,
+          [plan.id, clinic_id, patient_id, item.kind, item.title, item.instructions || null, item.owner_name || 'Unassigned', item.due_at || null,
+           item.priority || 'routine', item.reminder_channel || null, item.reminder_message || null, item.reminder_message ? 'draft' : 'not_required']
+        )).rows[0];
+        created.push(row);
+      }
+      await client.query('COMMIT');
+      await writeAudit({ clinicId: clinic_id, actorType: a.type, actorId: a.id, actorName: a.name, action: 'draft_followup_plan', subjectType: 'continuity_plan', subjectId: plan.id, runId: run_id, payload: { patient_id, obligation_count: created.length, status: 'draft' } });
+      await db.notify('nuktas_events', { type: 'continuity_plan_drafted', clinic_id, patient_id, plan_id: plan.id });
+      return textResult({ ok: true, plan_id: plan.id, status: 'draft', obligations: created.map((row) => ({ id: row.id, title: row.title, status: row.status, due_at: row.due_at })), note: 'Clinician review is required before activation or messaging.' });
+    } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+  }));
+
+  // ── 11. record_patient_update (exception-aware) ───────────────────────────
+  register(server, 'record_patient_update', {
+    title: 'Record a patient follow-up update',
+    description:
+      'Attach a patient-reported update to an obligation. Deterministic red-flag phrases create a needs-review exception for a clinician; the tool never gives medical advice.',
+    inputSchema: {
+      clinic_id: z.string(),
+      obligation_id: z.string(),
+      message: z.string().min(1).max(2000),
+      channel: z.enum(['sms', 'voice', 'whatsapp', 'staff']).optional(),
+      actor: ACTOR_SCHEMA,
+      run_id: z.string().optional(),
+    },
+  }, wrap('record_patient_update', async ({ clinic_id, obligation_id, message, channel, actor, run_id }) => {
+    await getClinicScope(clinic_id);
+    const { rows } = await db.query(`SELECT * FROM care_obligations WHERE id=$1 AND clinic_id=$2`, [obligation_id, clinic_id]);
+    const obligation = rows[0]; if (!obligation) return fail('Obligation not found in this clinic');
+    const result = classifyContinuityUpdate(message); const a = actorOf(actor);
+    const update = (await db.query(
+      `INSERT INTO patient_updates (obligation_id,clinic_id,patient_id,channel,message,classification,red_flag,evidence,recorded_by,recorded_by_name)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id,inserted_at`,
+      [obligation.id, clinic_id, obligation.patient_id, channel || 'sms', message, result.classification, result.red_flag, { source: 'patient_reported' }, a.type === 'user' ? a.id : null, a.name]
+    )).rows[0];
+    await db.query(`UPDATE care_obligations SET status=$2,reminder_status=CASE WHEN reminder_status='sent' THEN 'acknowledged' ELSE reminder_status END,updated_at=NOW() WHERE id=$1`, [obligation.id, result.next_status]);
+    await writeAudit({ clinicId: clinic_id, actorType: a.type, actorId: a.id, actorName: a.name, action: result.red_flag ? 'patient_update_escalated' : 'record_patient_update', subjectType: 'care_obligation', subjectId: obligation.id, runId: run_id, payload: { classification: result.classification, red_flag: result.red_flag } });
+    await db.notify('nuktas_events', { type: result.red_flag ? 'continuity_escalation' : 'continuity_update', clinic_id, patient_id: obligation.patient_id, obligation_id: obligation.id });
+    return textResult({ ok: true, update_id: update.id, classification: result.classification, red_flag: result.red_flag, obligation_status: result.next_status, note: result.red_flag ? 'Escalated for named clinician review. No clinical advice was sent.' : 'Update recorded for the care team.' });
+  }));
+
+  // ── 12. send_approved_reminder (approval gate) ────────────────────────────
+  register(server, 'send_approved_reminder', {
+    title: 'Send an approved reminder',
+    description:
+      'Send an exact, clinician-approved reminder through the configured hospital messaging webhook. A message is only marked sent when the provider returns a real message ID.',
+    inputSchema: {
+      clinic_id: z.string(),
+      obligation_id: z.string(),
+      destination: z.string().optional(),
+      consent_confirmed: z.boolean(),
+      actor: ACTOR_SCHEMA,
+      run_id: z.string().optional(),
+    },
+  }, wrap('send_approved_reminder', async ({ clinic_id, obligation_id, destination, consent_confirmed, actor, run_id }) => {
+    await getClinicScope(clinic_id);
+    const { rows } = await db.query(
+      `SELECT o.*,p.phone_number FROM care_obligations o JOIN patients p ON p.id=o.patient_id WHERE o.id=$1 AND o.clinic_id=$2`,
+      [obligation_id, clinic_id]
+    );
+    const obligation = rows[0]; if (!obligation) return fail('Obligation not found in this clinic');
+    if (!obligation.reminder_message) return fail('No reminder message exists');
+    if (['sent','delivered'].includes(obligation.reminder_status)) return textResult({ ok: true, already_sent: true, status: obligation.reminder_status });
+    if (obligation.reminder_status !== 'approved' || !obligation.reminder_approved_by) return fail('Named clinician approval is required before dispatch (the gate held)');
+    if (!consent_confirmed) return fail('Patient consent must be confirmed before dispatch');
+    const webhookUrl = process.env.MCP_MESSAGING_WEBHOOK_URL;
+    if (!webhookUrl) return fail('No messaging webhook is configured; no dispatch was recorded');
+    const to = String(destination || obligation.phone_number || '').trim();
+    if (!/^\+[1-9]\d{7,14}$/.test(to)) return fail('A valid E.164 destination is required');
+    let response;
+    try {
+      response = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(process.env.MCP_MESSAGING_WEBHOOK_TOKEN ? { Authorization: `Bearer ${process.env.MCP_MESSAGING_WEBHOOK_TOKEN}` } : {}),
+        },
+        body: JSON.stringify({ to, message: obligation.reminder_message, obligation_id: obligation.id, clinic_id }),
+        signal: AbortSignal.timeout(Number(process.env.MCP_MESSAGING_TIMEOUT_MS) || 10_000),
+      });
+    } catch (error) {
+      return fail(`Messaging provider unavailable: ${error.message}`);
+    }
+    const provider = await response.json().catch(() => ({}));
+    const providerMessageId = provider.message_id || provider.id || provider.sid;
+    if (!response.ok || !providerMessageId) return fail(`Messaging provider did not confirm delivery acceptance (${response.status})`);
+    const a = actorOf(actor);
+    const delivery = (await db.query(
+      `INSERT INTO reminder_deliveries (obligation_id,clinic_id,patient_id,channel,destination,status,external_id,simulated)
+       VALUES ($1,$2,$3,$4,$5,'sent',$6,false) RETURNING id,inserted_at`,
+      [obligation.id, clinic_id, obligation.patient_id, obligation.reminder_channel || 'sms', to, providerMessageId]
+    )).rows[0];
+    await db.query(`UPDATE care_obligations SET reminder_status='sent',reminder_sent_at=NOW(),updated_at=NOW() WHERE id=$1`, [obligation.id]);
+    await writeAudit({ clinicId: clinic_id, actorType: a.type, actorId: a.id, actorName: a.name, action: 'send_approved_reminder', subjectType: 'care_obligation', subjectId: obligation.id, runId: run_id, payload: { approved_by: obligation.reminder_approved_by_name, simulated: false, channel: obligation.reminder_channel, provider_message_id: providerMessageId } });
+    return textResult({ ok: true, delivery_id: delivery.id, status: 'sent', simulated: false, provider_message_id: providerMessageId, approved_by: obligation.reminder_approved_by_name });
   }));
 
   return server;

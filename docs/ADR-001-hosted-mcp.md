@@ -14,7 +14,7 @@ clinician-gated.
 ## Decision
 
 Host a separate **synthetic-data-only** Streamable HTTP MCP sandbox at
-`https://<judge-domain>/mcp`. It exposes the same eight governed tools as the
+`https://<judge-domain>/mcp`. It exposes the same twelve governed tools as the
 stdio server, requires a rotated bearer token, rate-limits callers, and runs
 behind Caddy TLS. It must never share a production hospital database.
 

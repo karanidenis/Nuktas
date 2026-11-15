@@ -22,6 +22,10 @@ const {
   requireServiceToken,
 } = require('../middleware/auth');
 const triage = require('../models/triage');
+const clinics = require('../models/clinics');
+const patients = require('../models/patients');
+const queue = require('../models/queue');
+const db = require('../db');
 const mcp = require('../mcp/triageClient');
 const agentService = require('../services/agent');
 const fhir = require('../services/fhir');
@@ -34,6 +38,118 @@ const TERMINAL_ASSESSMENT = ['applied', 'superseded'];
 function emit(io, clinicId, event, payload) {
   if (io) io.to(`clinic:${clinicId}`).emit(event, payload);
 }
+
+// ── Staff intake — real patient, observations and governed agent run ─────────
+
+router.post(
+  '/clinics/:clinic_id/triage/intake',
+  authenticate,
+  authorizeClinic,
+  asyncHandler(async (req, res) => {
+    const { clinic_id } = req.params;
+    const body = req.body || {};
+    const name = String(body.name || '').trim().slice(0, 120);
+    const phone = String(body.phone_number || '').replace(/\s+/g, '').slice(0, 32);
+    const chiefComplaint = String(body.chief_complaint || '').trim().slice(0, 500);
+    const language = ['en', 'sw'].includes(body.language) ? body.language : 'en';
+    const vitals = body.vitals || {};
+
+    if (name.length < 2) return res.status(400).json({ error: 'Patient name is required' });
+    if (!/^\+?[0-9]{9,15}$/.test(phone)) return res.status(400).json({ error: 'Enter a valid patient phone number' });
+    if (chiefComplaint.length < 3) return res.status(400).json({ error: 'Chief complaint is required' });
+    const requiredVitals = ['age_years', 'respiratory_rate', 'heart_rate', 'systolic_bp', 'temperature_c', 'spo2', 'avpu', 'mobility'];
+    const missing = requiredVitals.filter((field) => vitals[field] === undefined || vitals[field] === null || vitals[field] === '');
+    if (missing.length) return res.status(400).json({ error: `Missing observations: ${missing.join(', ')}`, missing });
+
+    const clinic = await clinics.getClinic(clinic_id);
+    if (!clinic) return res.status(404).json({ error: 'Clinic not found' });
+    let department = body.department_id ? await clinics.getDepartment(body.department_id) : null;
+    if (department && department.clinic_id !== clinic_id) return res.status(400).json({ error: 'Department is not in this clinic' });
+    if (!department) {
+      const departments = await clinics.getDepartmentsWithStats(clinic_id);
+      department = departments.find((item) => item.status !== 'closed') || departments[0];
+    }
+    if (!department) return res.status(409).json({ error: 'No clinic department is available' });
+
+    const patient = await patients.findOrCreate(phone);
+    const ageYears = Number(vitals.age_years);
+    const heightCm = vitals.height_cm === '' || vitals.height_cm == null ? null : Number(vitals.height_cm);
+    await db.query(
+      `UPDATE patients SET name=$1, age_years=$2, height_cm=$3, preferred_language=$4, updated_at=NOW() WHERE id=$5`,
+      [name, ageYears, heightCm, language, patient.id]
+    );
+
+    const { rows: callRows } = await db.query(
+      `INSERT INTO calls
+         (patient_id,clinic_id,language_code,chief_complaint,urgency_tier,
+          recommended_department,call_status,agent_summary)
+       VALUES ($1,$2,$3,$4,'medium',$5,'completed','Structured staff triage intake')
+       RETURNING id`,
+      [patient.id, clinic_id, language, chiefComplaint, department.name]
+    );
+    const entry = await queue.createEntry({
+      call_id: callRows[0].id,
+      clinic_id,
+      department_id: department.id,
+      patient_id: patient.id,
+      queue_number: queue.generateQueueNumber(clinic.code, department.code, 'medium'),
+      urgency_tier: 'medium',
+      estimated_wait_time: 60,
+    });
+
+    const actor = { type: 'user', id: req.user.id, name: req.user.name };
+    const recorded = await mcp.callTool('record_vitals', {
+      clinic_id,
+      patient_id: patient.id,
+      queue_entry_id: entry.id,
+      source: 'staff_entry',
+      actor,
+      vitals: {
+        age_years: ageYears,
+        ...(heightCm ? { height_cm: heightCm } : {}),
+        respiratory_rate: Number(vitals.respiratory_rate),
+        heart_rate: Number(vitals.heart_rate),
+        systolic_bp: Number(vitals.systolic_bp),
+        ...(vitals.diastolic_bp !== '' && vitals.diastolic_bp != null ? { diastolic_bp: Number(vitals.diastolic_bp) } : {}),
+        temperature_c: Number(vitals.temperature_c),
+        spo2: Number(vitals.spo2),
+        avpu: vitals.avpu,
+        mobility: vitals.mobility,
+        trauma: Boolean(vitals.trauma),
+        notes: 'Structured staff triage intake',
+      },
+    });
+    if (!recorded.ok) {
+      await triage.writeAudit({ clinicId: clinic_id, actorType: 'user', actorId: req.user.id, actorName: req.user.name, action: 'staff_intake_requires_correction', subjectType: 'queue_entry', subjectId: entry.id, payload: recorded.data });
+      return res.status(422).json({ error: recorded.data.error || 'Observations require correction', queue_entry: entry, details: recorded.data });
+    }
+
+    await patients.incrementVisitCount(patient.id);
+    const run = await triage.createAgentRun({
+      clinicId: clinic_id,
+      patientId: patient.id,
+      queueEntryId: entry.id,
+      trigger: 'staff_intake',
+      language,
+      input: { chief_complaint: chiefComplaint },
+    });
+    let agentStarted = true;
+    let agentError = null;
+    try {
+      await agentService.startRun({ run_id: run.id, clinic_id, patient_id: patient.id, queue_entry_id: entry.id, chief_complaint: chiefComplaint, language, trigger: 'staff_intake' });
+    } catch (error) {
+      agentStarted = false;
+      agentError = error.message;
+      await triage.updateAgentRun(run.id, { status: 'failed', error: error.message, finished: true });
+    }
+    await triage.writeAudit({ clinicId: clinic_id, actorType: 'user', actorId: req.user.id, actorName: req.user.name, action: 'staff_triage_intake_created', subjectType: 'queue_entry', subjectId: entry.id, runId: run.id, payload: { patient_id: patient.id, vitals_id: recorded.data.vitals_id, agent_started: agentStarted } });
+
+    const refreshed = await queue.getEntry(entry.id);
+    emit(req.app.get('io'), clinic_id, 'patient_joined', { queue_entry: refreshed });
+    emit(req.app.get('io'), clinic_id, 'agent_run_started', { run_id: run.id, patient_id: patient.id, queue_entry_id: entry.id });
+    res.status(202).json({ ok: true, queue_entry: refreshed, run_id: run.id, agent_started: agentStarted, agent_error: agentError, next: 'clinical_review' });
+  })
+);
 
 // ── Read: the review queue ────────────────────────────────────────────────────
 

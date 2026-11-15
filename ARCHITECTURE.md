@@ -33,8 +33,13 @@ cannot mutate Nuktas queue state.
 - `evaluateGate(assessment, approval)` decides: assessment exists, linked to queue entry, not already applied, approval exists and decision=approved.
 - Priority never guessed by LLM. Clinical signs proposed by model; scoring/catalogue is deterministic in SATS module.
 
-## MCP tools (8)
-get_waiting_queue, get_latest_vitals, get_patient_history, record_vitals, assess_triage_priority, flag_deterioration_for_review, request_clinician_approval, apply_approved_queue_update.
+## MCP tools (12)
+Triage: get_waiting_queue, get_latest_vitals, get_patient_history, record_vitals,
+assess_triage_priority, flag_deterioration_for_review,
+request_clinician_approval, apply_approved_queue_update.
+
+Continuity: list_care_obligations, draft_followup_plan,
+record_patient_update, send_approved_reminder.
 
 ## Realtime
 Postgres `LISTEN/NOTIFY` on channel `nuktas_events`; server bridge forwards to Socket.IO rooms `clinic:{id}`.

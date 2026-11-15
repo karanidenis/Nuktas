@@ -45,12 +45,22 @@ workflow:
 8. Tool calls, recommendations, decisions, and queue changes are recorded in an
    append-only audit trail.
 
-The web application is organized into three clinical workspaces:
+For a non-seeded demonstration, open **Rapid intake**, enter a synthetic patient
+and current observations, and select **Record and assess patient**. The API
+creates the queue record, stores plausibility-checked observations through MCP,
+starts the governed agent, and sends the recommendation to **Clinical review**.
+High-risk English and Swahili complaint combinations are reconciled with
+structured SATS signs by deterministic rules before scoring, closing the
+documented model-omission gap without allowing an automatic queue change.
+
+The web application is organized into five clinical workspaces:
 
 - **Patient queue** — current load, urgency, patient overview, and visit actions.
+- **Rapid intake** — structured patient registration and current observations.
 - **Clinical review** — evidence and pending recommendations requiring a human
   decision.
-- **Activity & audit** — agent runs, tool steps, audit events, and load trends.
+- **Continuity** — post-discharge obligations, evidence and patient updates.
+- **Operations** — outcomes, integration status, agent runs and audit evidence.
 
 ## Decision boundary
 
@@ -251,7 +261,7 @@ residency.
 
 ## MCP server
 
-Nuktas exposes eight clinic-scoped tools:
+Nuktas exposes twelve clinic-scoped tools across triage and continuity of care:
 
 | Tool | Type | Effect |
 |---|---|---|
@@ -263,6 +273,10 @@ Nuktas exposes eight clinic-scoped tools:
 | `flag_deterioration_for_review` | Action | Requests a governed second look |
 | `request_clinician_approval` | Action | Places a recommendation in clinical review |
 | `apply_approved_queue_update` | Gated action | Changes the queue only after named approval |
+| `list_care_obligations` | Read | Returns the post-discharge continuity board |
+| `draft_followup_plan` | Draft action | Creates a draft plan and owned obligations for clinician review |
+| `record_patient_update` | Action | Records acknowledgement, questions, missed care or red-flag updates |
+| `send_approved_reminder` | Gated action | Uses the hospital messaging webhook and records `sent` only after a real provider message ID |
 
 Hospitals can use this MCP server as a local sidecar without adopting the Nuktas
 dashboard. See [MCP_INTEGRATION.md](MCP_INTEGRATION.md) for stdio and remote
@@ -305,9 +319,26 @@ npm --prefix mcp-server run smoke:remote
 unset MCP_REMOTE_TOKEN
 ```
 
-The expected result lists all eight tools and reports one synthetic queue entry.
+The expected result lists all twelve tools and reports the synthetic queue and continuity obligations.
 Render free PostgreSQL databases expire after 30 days, so the judge sandbox must
 be recreated or upgraded before that deadline.
+
+## Real patient follow-up
+
+Continuity actions do not need a messaging account to be testable. A clinician
+can issue a cryptographically random, expiring patient link from the Continuity
+workspace. Only the SHA-256 token hash is stored. The patient can record one
+response without a staff login: completed, missed, needs help, or worsening.
+Their response updates the clinical board and worsening symptoms are routed to
+named clinician review.
+
+SMS is an optional transport for that link. The application resolves the phone
+number and active messaging consent from the patient record; staff do not
+retype either value. Nuktas marks a delivery `sent` only when Twilio returns a
+provider message ID. If the provider is missing or rejects the request, the UI records a
+failed delivery, leaves the reminder approved for retry, and exposes the secure
+link for copying. The remote MCP follows the same truthfulness rule through a
+configurable hospital messaging webhook.
 
 ## Architecture
 
@@ -347,6 +378,9 @@ The complete template is [.env.example](.env.example). Common overrides are:
 | `TTS_ENGINE` | `mms` for CPU or `chatterbox` for GPU | `mms` |
 | `MCP_REMOTE_TOKEN` | Protects Streamable HTTP MCP | Demo-only local value |
 | `MCP_ALLOWED_HOSTS` | HTTP Host allow-list | `localhost,127.0.0.1` |
+| `PATIENT_LINK_BASE_URL` | Public web origin used in secure follow-up links | `CLIENT_URL` |
+| `FOLLOWUP_TOKEN_TTL_HOURS` | Patient-link validity | `72` |
+| `MCP_MESSAGING_WEBHOOK_URL` | Optional real hospital messaging adapter | Unset; dispatch refuses |
 | `MODEL_COST_PER_1M_TOKENS` | Optional estimate shown in demo metrics | Unset / self-hosted |
 | `FHIR_PUBLIC_BASE_URL` | Public identity used in FHIR Bundle links | `http://localhost:8080/fhir` |
 | `FHIR_SERVER_TOKEN` | Optional bearer token for a remote FHIR server | Unset locally |
@@ -378,6 +412,7 @@ Current verified baseline:
 - Server interoperability: 2 passing FHIR Bundle tests
 - Agent: 13 passing tests
 - Client: production build passes
+- Patient continuity: secure-link response and escalation flow passes end to end
 - FHIR Bundle: collection identity and transaction-idempotency tests pass
 - HAPI FHIR R4: live transaction and resource-search verification passes
 - Production MCP dependencies: 0 known audit vulnerabilities at last check

@@ -24,7 +24,8 @@ test('hosted MCP requires bearer auth and exposes all tools', async () => {
     const transport = new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers: { Authorization: 'Bearer judge-token' } } });
     const client = new Client({ name: 'hosted-mcp-test', version: '1.0.0' });
     await client.connect(transport); const result = await client.listTools();
-    assert.equal(result.tools.length, 8); assert.ok(result.tools.some((tool) => tool.name === 'assess_triage_priority'));
+    assert.equal(result.tools.length, 12); assert.ok(result.tools.some((tool) => tool.name === 'assess_triage_priority'));
+    assert.ok(result.tools.some((tool) => tool.name === 'list_care_obligations'));
     await client.close();
   } finally { await new Promise((resolve) => listener.close(resolve)); }
 });

@@ -3,9 +3,13 @@ const { groqChat } = require('./openai');
 
 let twilioClient = null;
 
+function isConfigured() {
+  return Boolean(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER);
+}
+
 function getClient() {
   if (!twilioClient) {
-    if (!process.env.TWILIO_ACCOUNT_SID || !process.env.TWILIO_AUTH_TOKEN) {
+    if (!isConfigured()) {
       console.warn('Twilio credentials not configured — SMS disabled');
       return null;
     }
@@ -105,4 +109,4 @@ async function sendQueueConfirmation(patient, queueNumber, estimatedWait, nearby
   await sendSms(patient.phone_number, body + additionalInfo);
 }
 
-module.exports = { sendSms, sendYourTurn, sendQueueConfirmation };
+module.exports = { isConfigured, sendSms, sendYourTurn, sendQueueConfirmation };

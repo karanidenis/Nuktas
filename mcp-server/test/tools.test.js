@@ -23,6 +23,10 @@ const EXPECTED_TOOLS = [
   'flag_deterioration_for_review',
   'request_clinician_approval',
   'apply_approved_queue_update',
+  'list_care_obligations',
+  'draft_followup_plan',
+  'record_patient_update',
+  'send_approved_reminder',
 ];
 
 test('the MCP server registers every advertised tool (listTools over the wire)', async () => {

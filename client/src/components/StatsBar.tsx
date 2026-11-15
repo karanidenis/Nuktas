@@ -3,8 +3,8 @@ import type { QueueStats } from "../types";
 
 const cards = [
   { key: "waiting", label: "Waiting", color: "blue.700" },
-  { key: "checked_in", label: "Checked in", color: "purple.700" },
-  { key: "in_progress", label: "In care", color: "green.700" },
+  { key: "checked_in", label: "Ready", color: "purple.700" },
+  { key: "in_progress", label: "In consultation", color: "green.700" },
   { key: "critical", label: "Critical", color: "red.700" },
 ] as const;
 

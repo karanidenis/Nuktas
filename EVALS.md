@@ -84,7 +84,7 @@ This document records verifiable test tasks for the Nuktas triage agent. Each ta
 - Setup: start the Streamable HTTP application on an ephemeral port; call it
   without credentials, then connect with the official MCP client and bearer token.
 - Expected: unauthenticated request is 401; authenticated `tools/list` returns
-  all eight governed tools.
+  all twelve governed tools.
 - Result: **PASS** (`mcp-server/test/http.test.js`).
 - Evidence: 2026-11-10 suite reports 30 passed, 0 failed.
 
@@ -125,10 +125,22 @@ This document records verifiable test tasks for the Nuktas triage agent. Each ta
 - Evidence: server test output, `fhir_sync_jobs`, audit events,
   CapabilityStatement, and HAPI search responses.
 
-## Unfixed failure (at submission)
+### T14: Deterministic complaint safeguard catches structured-sign omission
+- Setup: record normal adult observations with the complaint “Severe chest pain
+  and difficulty breathing”, while the model proposes only `severe_pain`.
+- Expected: the deterministic complaint layer adds `severe_resp_distress`, the
+  SATS result is Red, the safety rule is visible in the rationale, and the case
+  remains pending clinician review.
+- Result: **PASS** in English and Swahili regression tests and in a live staff
+  intake on 2026-11-14. The fresh queue record reached Clinical Review as Red
+  with TEWS 1 and `chest_pain_with_breathing_difficulty` evidence.
+- Evidence: `mcp-server/test/sats.test.js`, the clinical-review evidence panel,
+  and the `staff_triage_intake_created` audit event.
 
-**E9 — a real LLM can under-report emergency signs, so a true emergency may be scored
-Orange instead of Red.**
+## Resolved failure
+
+**E9 — a real LLM could under-report emergency signs, so a true emergency could
+be scored Orange instead of Red.**
 
 - Reproduction (live model, not the scripted double):
   ```
@@ -142,18 +154,17 @@ Orange instead of Red.**
   The agent proposed `severe_pain` (a SATS *very urgent* discriminator) to
   `assess_triage_priority`; it did **not** propose `severe_resp_distress` — the SATS
   emergency sign for the reported difficulty breathing — so the Red path never fired.
-- Root cause: by design the LLM only *proposes* clinical signs and the deterministic
-  SATS layer scores exactly what it is handed. The core guarantee ("the model cannot
-  move the queue") holds, but the model can under-triage **by omission**, and there is
-  no deterministic safety-net over the free-text complaint yet.
+- Root cause: by design the LLM only *proposes* clinical signs. Before the fix,
+  the deterministic SATS layer scored exactly what it was handed and could not
+  detect an omitted sign.
 - Mitigations already in place: nothing reaches the queue without explicit named nurse
   approval; the brief reports low confidence and lists missing observations when vitals
   are absent, so the nurse sees the uncertainty.
-- Fix (not implemented): add a deterministic phrase→emergency-sign safety net before
-  `assess_triage_priority` (e.g. "chest pain" **and** "difficulty breathing" ⇒ require
-  `severe_resp_distress` review) plus a regression test asserting a Red/Orange floor for
-  those phrases.
-- Status: **open**.
+- Fix: a deterministic English/Swahili complaint safeguard now reconciles
+  high-risk phrases with structured SATS signs before scoring. Triggered rules
+  are persisted in assessment evidence and shown to the clinician.
+- Status: **resolved and regression-tested** on 2026-11-14. This remains a
+  focused safety net, not a diagnosis engine; facility validation is required.
 
 ## Commands
 - MCP tests: `npm --prefix mcp-server test`

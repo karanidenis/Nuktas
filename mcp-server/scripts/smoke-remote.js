@@ -7,6 +7,7 @@ const { StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/cli
 async function main() {
   const url = process.env.MCP_URL;
   const token = process.env.MCP_REMOTE_TOKEN;
+  const clinicId = process.env.MCP_SMOKE_CLINIC_ID || '00000000-0000-4000-8000-000000000101';
   if (!url || !token) throw new Error('Set MCP_URL and MCP_REMOTE_TOKEN');
 
   const transport = new StreamableHTTPClientTransport(new URL(url), {
@@ -18,10 +19,15 @@ async function main() {
     const { tools } = await client.listTools();
     const queue = await client.callTool({
       name: 'get_waiting_queue',
-      arguments: { clinic_id: '00000000-0000-4000-8000-000000000101' },
+      arguments: { clinic_id: clinicId },
     });
     const payload = JSON.parse(queue.content[0].text);
-    process.stdout.write(`${JSON.stringify({ ok: true, tools: tools.map((tool) => tool.name), queue_count: payload.count })}\n`);
+    const continuity = await client.callTool({
+      name: 'list_care_obligations',
+      arguments: { clinic_id: clinicId },
+    });
+    const continuityPayload = JSON.parse(continuity.content[0].text);
+    process.stdout.write(`${JSON.stringify({ ok: true, tools: tools.map((tool) => tool.name), queue_count: payload.count, obligation_count: continuityPayload.count })}\n`);
   } finally {
     await client.close();
   }

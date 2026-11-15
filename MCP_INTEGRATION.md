@@ -22,7 +22,7 @@ clinic scope and append-only audit records live there.
 ```
 
 Install dependencies once with `npm ci --omit=dev --prefix mcp-server`. The MCP
-host will discover eight tools. The model-facing Nuktas agent intentionally
+host will discover twelve tools. The model-facing Nuktas triage agent intentionally
 hides `apply_approved_queue_update`; a hospital application should likewise
 reserve it for its trusted clinician-approval service.
 
@@ -33,10 +33,27 @@ reserve it for its trusted clinician-approval service.
 - Reuse deterministic SATS scoring, the named-clinician gate and audit trail
   without using the Nuktas web UI.
 
+## Real reminder delivery
+
+`send_approved_reminder` never simulates success. Configure a hospital-local
+messaging adapter before exposing that action:
+
+```text
+MCP_MESSAGING_WEBHOOK_URL=https://hospital.example.org/api/messages
+MCP_MESSAGING_WEBHOOK_TOKEN=replace_with_a_scoped_service_token
+MCP_MESSAGING_TIMEOUT_MS=10000
+```
+
+Nuktas posts `{to,message,obligation_id,clinic_id}`. The adapter must return a
+successful HTTP response containing `message_id` (or `id`/`sid`). Without that
+evidence the tool returns an error and does not create a sent delivery. Callers
+must also provide `consent_confirmed: true`; the named-clinician approval gate
+still applies before the webhook can be called.
+
 ## Hosted judge sandbox
 
 The repository includes a stateless Streamable HTTP transport for technical
-evaluation. It uses the same eight tools, requires a bearer token, and is
+evaluation. It uses the same twelve tools, requires a bearer token, and is
 designed for a separate synthetic-data-only database.
 
 ```json
@@ -86,14 +103,15 @@ MCP_REMOTE_TOKEN='the-secret-token' \
 npm --prefix mcp-server run smoke:remote
 ```
 
-The smoke command uses the official MCP client, discovers all eight tools, and
-calls `get_waiting_queue` against the synthetic clinic. Stable sandbox IDs for
+The smoke command uses the official MCP client, discovers all twelve tools, and
+calls `get_waiting_queue` plus `list_care_obligations` against the synthetic clinic. Stable sandbox IDs for
 technical testing are:
 
 ```text
 clinic_id      00000000-0000-4000-8000-000000000101
 patient_id     00000000-0000-4000-8000-000000000401
 queue_entry_id 00000000-0000-4000-8000-000000000601
+obligation_id  00000000-0000-4000-8000-000000000901
 ```
 
 Render free web services can sleep when idle, and free Render PostgreSQL expires

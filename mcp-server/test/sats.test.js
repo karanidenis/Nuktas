@@ -8,6 +8,7 @@ const {
   scoreTews,
   selectBand,
   colourFromTews,
+  complaintSafetySignals,
 } = require('../src/sats');
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -171,6 +172,27 @@ test('unknown clinical signs are reported, not silently trusted', () => {
   const r = urgentSigns(NEUTRAL_ADULT, ['definitely_dying']);
   assert.deepEqual(r.unknown_signs, ['definitely_dying']);
   assert.equal(r.colour, 'green');
+});
+
+test('complaint safety rules catch the documented chest-pain breathing omission', () => {
+  const r = assess(NEUTRAL_ADULT, {
+    clinicalSigns: ['severe_pain'],
+    chiefComplaint: 'Severe chest pain and difficulty breathing',
+  });
+  assert.equal(r.colour, 'red');
+  assert.ok(r.clinical_signs.some((sign) => sign.code === 'severe_resp_distress'));
+  assert.deepEqual(r.complaint_safety_signals.map((signal) => signal.id), ['chest_pain_with_breathing_difficulty']);
+});
+
+test('complaint safeguards cover Swahili chest pain with breathing difficulty', () => {
+  const signals = complaintSafetySignals('Ana maumivu makali ya kifua na kushindwa kupumua');
+  assert.ok(signals.some((signal) => signal.sign === 'severe_resp_distress'));
+});
+
+test('complaint safeguards do not escalate unrelated text', () => {
+  const r = assess(NEUTRAL_ADULT, { chiefComplaint: 'Mild ankle pain after walking' });
+  assert.equal(r.colour, 'green');
+  assert.deepEqual(r.complaint_safety_signals, []);
 });
 
 // ── Missing / implausible data handling ───────────────────────────────────────

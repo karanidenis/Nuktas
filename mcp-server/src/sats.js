@@ -51,6 +51,56 @@ const COLOUR_META = Object.freeze({
 
 const SEVERITY = { green: 1, yellow: 2, orange: 3, red: 4 };
 
+// Deterministic complaint safeguards. These rules do not diagnose a patient and
+// do not replace the SATS discriminator checklist. They close a narrower safety
+// gap: when a high-risk phrase is present in the recorded complaint but an LLM
+// omits the corresponding structured sign, the omission must be visible and the
+// more urgent SATS floor must still reach a clinician.
+const COMPLAINT_SAFETY_RULES = Object.freeze([
+  {
+    id: 'chest_pain_with_breathing_difficulty',
+    sign: 'severe_resp_distress',
+    label: 'Chest pain with breathing difficulty',
+    all: [
+      /\b(chest pain|chest tight(?:ness)?|maumivu (?:makali )?ya kifua|kifua (?:kinauma|kubana))\b/i,
+      /\b(short(?:ness)? of breath|difficulty breathing|trouble breathing|cannot breathe|can'?t breathe|kushindwa kupumua|kupumua kwa shida)\b/i,
+    ],
+  },
+  {
+    id: 'unresponsive_or_unconscious',
+    sign: 'unconscious',
+    label: 'Unresponsive or unconscious',
+    any: [/\b(unresponsive|unconscious|not waking|hajitambui|haamki)\b/i],
+  },
+  {
+    id: 'active_seizure',
+    sign: 'current_seizure',
+    label: 'Current seizure or convulsion',
+    any: [/\b(current(?:ly)? seiz(?:ing|ure)|active seizure|convuls(?:ing|ion)|degedege sasa|anatetemeka bila kudhibitiwa)\b/i],
+  },
+  {
+    id: 'uncontrolled_bleeding',
+    sign: 'uncontrolled_bleeding',
+    label: 'Uncontrolled bleeding',
+    any: [/\b(uncontrolled bleeding|bleeding (?:will not|won'?t) stop|kutokwa damu (?:nyingi|kusikokoma)|damu haikomi)\b/i],
+  },
+  {
+    id: 'acute_focal_neurology',
+    sign: 'focal_neurology',
+    label: 'Possible acute focal neurological deficit',
+    any: [/\b(face droop|one-sided weakness|sudden slurred speech|mkono mmoja dhaifu|uso umepinda|maneno hayaeleweki ghafla)\b/i],
+  },
+]);
+
+function complaintSafetySignals(chiefComplaint) {
+  const text = String(chiefComplaint || '').trim();
+  if (!text) return [];
+  return COMPLAINT_SAFETY_RULES.filter((rule) => {
+    if (rule.all) return rule.all.every((pattern) => pattern.test(text));
+    return rule.any?.some((pattern) => pattern.test(text));
+  }).map(({ id, sign, label }) => ({ id, sign, label }));
+}
+
 // ── Published clinical precedence signs ───────────────────────────────────────
 // A curated, cited subset of the SATS "clinical signs" tables. The agent may
 // propose that a sign is present from the conversation; this catalogue decides
@@ -325,10 +375,12 @@ function mostUrgent(...colours) {
  */
 function assess(vitals = {}, opts = {}) {
   const proposedSigns = Array.isArray(opts.clinicalSigns) ? opts.clinicalSigns : [];
+  const safetySignals = complaintSafetySignals(opts.chiefComplaint);
+  const reconciledSigns = [...new Set([...proposedSigns, ...safetySignals.map((signal) => signal.sign)])];
 
   const knownSigns = [];
   const unknownSigns = [];
-  for (const code of proposedSigns) {
+  for (const code of reconciledSigns) {
     const sign = SIGN_CATALOG[code];
     if (sign) knownSigns.push({ code, ...sign });
     else unknownSigns.push(code);
@@ -367,6 +419,9 @@ function assess(vitals = {}, opts = {}) {
   if (knownSigns.length) {
     rationaleParts.push(`Clinical sign(s): ${knownSigns.map((s) => s.label).join('; ')}.`);
   }
+  if (safetySignals.length) {
+    rationaleParts.push(`Complaint safety rule(s) required clinician review: ${safetySignals.map((signal) => signal.label).join('; ')}.`);
+  }
   if (tews.total != null) {
     rationaleParts.push(`TEWS ${tews.total} (${tews.label}) → ${tewsColour?.toUpperCase()} by the SATS flowchart.`);
   }
@@ -392,6 +447,7 @@ function assess(vitals = {}, opts = {}) {
       figure: tews.figure,
     },
     clinical_signs: knownSigns,
+    complaint_safety_signals: safetySignals,
     unknown_signs: unknownSigns,
     spo2: tews.spo2,
     colour: finalColour,
@@ -412,11 +468,13 @@ module.exports = {
   SATS_SOURCE,
   COLOUR_META,
   SIGN_CATALOG,
+  COMPLAINT_SAFETY_RULES,
   TEWS,
   PLAUSIBLE,
   SEVERITY,
   selectBand,
   scoreTews,
   colourFromTews,
+  complaintSafetySignals,
   assess,
 };

@@ -1,5 +1,5 @@
 const express = require('express');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, authorizeClinic } = require('../middleware/auth');
 const queue = require('../models/queue');
 const clinics = require('../models/clinics');
 const { asyncHandler } = require('../utils/asyncHandler');
@@ -10,7 +10,7 @@ const router = express.Router();
 router.use(authenticate);
 
 // GET /api/v1/clinics/:clinic_id/queue
-router.get('/clinics/:clinic_id/queue', asyncHandler(async (req, res) => {
+router.get('/clinics/:clinic_id/queue', authorizeClinic, asyncHandler(async (req, res) => {
   const { clinic_id } = req.params;
   const [entries, stats] = await Promise.all([
     queue.getClinicQueue(clinic_id),
@@ -20,7 +20,7 @@ router.get('/clinics/:clinic_id/queue', asyncHandler(async (req, res) => {
 }));
 
 // GET /api/v1/clinics/:clinic_id/departments
-router.get('/clinics/:clinic_id/departments', asyncHandler(async (req, res) => {
+router.get('/clinics/:clinic_id/departments', authorizeClinic, asyncHandler(async (req, res) => {
   const { clinic_id } = req.params;
   const depts = await clinics.getDepartmentsWithStats(clinic_id);
   res.json({
@@ -39,9 +39,13 @@ router.get('/clinics/:clinic_id/departments', asyncHandler(async (req, res) => {
 }));
 
 // POST /api/v1/clinics/:clinic_id/queue/:queue_id/check-in
-router.post('/clinics/:clinic_id/queue/:queue_id/check-in', asyncHandler(async (req, res) => {
+router.post('/clinics/:clinic_id/queue/:queue_id/check-in', authorizeClinic, asyncHandler(async (req, res) => {
   const { queue_id, clinic_id } = req.params;
-  const entry = await queue.checkInEntry(queue_id);
+  const current = await queue.getEntry(queue_id);
+  if (!current || current.clinic_id !== clinic_id) return res.status(404).json({ error: 'Queue entry not found' });
+  let entry;
+  try { entry = await queue.transitionEntry(queue_id, 'checked_in'); }
+  catch (error) { if (error.code === 'INVALID_QUEUE_TRANSITION') return res.status(409).json({ error: error.message }); throw error; }
   if (!entry) return res.status(404).json({ error: 'Queue entry not found' });
 
   // Broadcast real-time update
@@ -55,21 +59,16 @@ router.post('/clinics/:clinic_id/queue/:queue_id/check-in', asyncHandler(async (
 }));
 
 // POST /api/v1/clinics/:clinic_id/queue/:queue_id/status
-router.post('/clinics/:clinic_id/queue/:queue_id/status', asyncHandler(async (req, res) => {
+router.post('/clinics/:clinic_id/queue/:queue_id/status', authorizeClinic, asyncHandler(async (req, res) => {
   const { queue_id, clinic_id } = req.params;
   const { status } = req.body;
 
-  const statusHandlers = {
-    checked_in: () => queue.checkInEntry(queue_id),
-    in_progress: () => queue.startEntry(queue_id),
-    completed:   () => queue.completeEntry(queue_id),
-    no_show:     () => queue.markNoShow(queue_id),
-  };
-
-  const handler = statusHandlers[status];
-  if (!handler) return res.status(400).json({ error: `Invalid status: ${status}` });
-
-  const entry = await handler();
+  if (!['checked_in', 'in_progress', 'completed', 'no_show'].includes(status)) return res.status(400).json({ error: `Invalid status: ${status}` });
+  const current = await queue.getEntry(queue_id);
+  if (!current || current.clinic_id !== clinic_id) return res.status(404).json({ error: 'Queue entry not found' });
+  let entry;
+  try { entry = await queue.transitionEntry(queue_id, status); }
+  catch (error) { if (error.code === 'INVALID_QUEUE_TRANSITION') return res.status(409).json({ error: error.message }); throw error; }
   if (!entry) return res.status(404).json({ error: 'Queue entry not found' });
 
   req.app.get('io').to(`clinic:${clinic_id}`).emit('status_update', {

@@ -23,6 +23,7 @@ export type QueueStatus = "waiting" | "checked_in" | "in_progress" | "completed"
 
 export interface QueueEntry {
   id: string;
+  clinic_id?: string;
   queue_number: string;
   urgency_tier: UrgencyTier;
   urgency_color: string;
@@ -34,6 +35,11 @@ export interface QueueEntry {
   department: Department | null;
   chief_complaint: string | null;
   red_flag_details: string | null;
+  latest_observed_at?: string | null;
+  latest_spo2?: number | null;
+  latest_respiratory_rate?: number | null;
+  assessment_status?: string | null;
+  target_minutes?: number | null;
   inserted_at: string;
 }
 

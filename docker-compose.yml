@@ -31,6 +31,9 @@ services:
       MCP_REMOTE_TOKEN: ${MCP_REMOTE_TOKEN:-local_judge_token_change_me}
       MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-localhost,127.0.0.1}
       MCP_RATE_LIMIT: ${MCP_RATE_LIMIT:-120}
+      MCP_MESSAGING_WEBHOOK_URL: ${MCP_MESSAGING_WEBHOOK_URL:-}
+      MCP_MESSAGING_WEBHOOK_TOKEN: ${MCP_MESSAGING_WEBHOOK_TOKEN:-}
+      MCP_MESSAGING_TIMEOUT_MS: ${MCP_MESSAGING_TIMEOUT_MS:-10000}
     ports:
       - "127.0.0.1:${MCP_HTTP_PORT:-8200}:8200"
     depends_on:
@@ -62,6 +65,8 @@ services:
       # http://localhost:5173 in the local-development .env. Reusing that value
       # here breaks API and Socket.IO CORS for the nginx UI on port 80.
       CLIENT_URL: ${DOCKER_CLIENT_URL:-http://localhost}
+      PATIENT_LINK_BASE_URL: ${PATIENT_LINK_BASE_URL:-http://localhost}
+      FOLLOWUP_TOKEN_TTL_HOURS: ${FOLLOWUP_TOKEN_TTL_HOURS:-72}
       ASR_BASE_URL: http://asr:8010
       TTS_BASE_URL: http://tts:8011
       # LLM: bundled Ollama by default. Set LLM_* in .env to point Docker at your

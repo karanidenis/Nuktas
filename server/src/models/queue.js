@@ -9,6 +9,7 @@ function urgencyColor(tier) {
 function formatEntry(row) {
   return {
     id: row.id,
+    clinic_id: row.clinic_id,
     queue_number: row.queue_number,
     urgency_tier: row.urgency_tier,
     urgency_color: urgencyColor(row.urgency_tier),
@@ -33,6 +34,11 @@ function formatEntry(row) {
       : null,
     chief_complaint: row.chief_complaint ?? null,
     red_flag_details: row.red_flag_details ?? null,
+    latest_observed_at: row.latest_observed_at ? new Date(row.latest_observed_at).toISOString() : null,
+    latest_spo2: row.latest_spo2 == null ? null : Number(row.latest_spo2),
+    latest_respiratory_rate: row.latest_respiratory_rate == null ? null : Number(row.latest_respiratory_rate),
+    assessment_status: row.assessment_status ?? null,
+    target_minutes: row.target_minutes == null ? null : Number(row.target_minutes),
     inserted_at: row.inserted_at ? new Date(row.inserted_at).toISOString() : null,
   };
 }
@@ -54,11 +60,28 @@ const BASE_SELECT = `
     d.code      AS dept_code,
     c.chief_complaint,
     c.red_flag_details,
-    c.red_flag_detected
+    c.red_flag_detected,
+    lv.recorded_at AS latest_observed_at,
+    lv.spo2 AS latest_spo2,
+    lv.respiratory_rate AS latest_respiratory_rate,
+    la.status AS assessment_status,
+    la.target_minutes
   FROM queue_entries qe
   LEFT JOIN patients    p ON p.id = qe.patient_id
   LEFT JOIN departments d ON d.id = qe.department_id
   LEFT JOIN calls       c ON c.id = qe.call_id
+  LEFT JOIN LATERAL (
+    SELECT recorded_at, spo2, respiratory_rate
+      FROM vitals v
+     WHERE v.queue_entry_id = qe.id
+     ORDER BY recorded_at DESC LIMIT 1
+  ) lv ON true
+  LEFT JOIN LATERAL (
+    SELECT status, target_minutes
+      FROM triage_assessments a
+     WHERE a.queue_entry_id = qe.id
+     ORDER BY inserted_at DESC LIMIT 1
+  ) la ON true
 `;
 
 // ── Reads ─────────────────────────────────────────────────────────────────────
@@ -168,6 +191,27 @@ async function markNoShow(id) {
   return getEntry(id);
 }
 
+async function transitionEntry(id, nextStatus) {
+  const entry = await getEntry(id);
+  if (!entry) return null;
+  const allowed = {
+    waiting: ['checked_in', 'no_show'],
+    checked_in: ['in_progress', 'no_show'],
+    in_progress: ['completed'],
+    completed: [],
+    no_show: [],
+  };
+  if (!allowed[entry.status]?.includes(nextStatus)) {
+    const error = new Error(`Cannot move a patient from ${entry.status} to ${nextStatus}`);
+    error.code = 'INVALID_QUEUE_TRANSITION';
+    throw error;
+  }
+  if (nextStatus === 'checked_in') return checkInEntry(id);
+  if (nextStatus === 'in_progress') return startEntry(id);
+  if (nextStatus === 'completed') return completeEntry(id);
+  return markNoShow(id);
+}
+
 async function acknowledgeAlert(entryId, userId) {
   await updateEntryStatus(entryId, {
     critical_alert_acknowledged: true,
@@ -250,6 +294,7 @@ module.exports = {
   startEntry,
   completeEntry,
   markNoShow,
+  transitionEntry,
   acknowledgeAlert,
   createEntry,
   generateQueueNumber,

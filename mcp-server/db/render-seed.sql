@@ -95,3 +95,41 @@ VALUES (
   'Synthetic observations for the public judge sandbox.'
 )
 ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO continuity_plans (
+  id, clinic_id, patient_id, queue_entry_id, status, summary,
+  discharge_instructions, created_by, created_by_name,
+  approved_by, approved_by_name, approved_at
+)
+VALUES (
+  '00000000-0000-4000-8000-000000000801',
+  '00000000-0000-4000-8000-000000000101',
+  '00000000-0000-4000-8000-000000000401',
+  '00000000-0000-4000-8000-000000000601',
+  'active', 'Synthetic post-discharge follow-up plan',
+  'Return immediately for worsening chest pain, breathing difficulty or fainting.',
+  '00000000-0000-4000-8000-000000000301', 'Dr. Amina Njeri (Synthetic)',
+  '00000000-0000-4000-8000-000000000301', 'Dr. Amina Njeri (Synthetic)', NOW()
+)
+ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status, updated_at=NOW();
+
+INSERT INTO care_obligations (
+  id, plan_id, clinic_id, patient_id, kind, title, instructions,
+  owner_type, owner_name, due_at, priority, status, reminder_channel,
+  reminder_message, reminder_status, reminder_approved_by,
+  reminder_approved_by_name, reminder_approved_at, fhir_reference
+)
+VALUES (
+  '00000000-0000-4000-8000-000000000901',
+  '00000000-0000-4000-8000-000000000801',
+  '00000000-0000-4000-8000-000000000101',
+  '00000000-0000-4000-8000-000000000401',
+  'follow_up', '48-hour clinical follow-up',
+  'Review breathing, chest symptoms and the clinician-authored discharge plan.',
+  'team', 'Emergency follow-up team', NOW()+INTERVAL '48 hours', 'urgent',
+  'waiting_patient', 'sms',
+  'Nuktas: your clinical follow-up is due within 48 hours. Seek urgent care now if breathing or chest symptoms worsen.',
+  'approved', '00000000-0000-4000-8000-000000000301',
+  'Dr. Amina Njeri (Synthetic)', NOW(), 'Appointment/synthetic-followup'
+)
+ON CONFLICT (id) DO UPDATE SET due_at=EXCLUDED.due_at, reminder_status=EXCLUDED.reminder_status, updated_at=NOW();

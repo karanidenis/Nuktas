@@ -356,3 +356,109 @@ CREATE INDEX IF NOT EXISTS idx_approvals_assessment    ON approvals(assessment_i
 CREATE INDEX IF NOT EXISTS idx_audit_clinic            ON audit_events(clinic_id, inserted_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_run               ON audit_events(run_id);
 CREATE INDEX IF NOT EXISTS idx_fhir_sync_pending       ON fhir_sync_jobs(status, next_attempt_at);
+
+-- ── Continuity of care ──────────────────────────────────────────────────────
+-- A clinician-approved post-visit plan is broken into owned obligations. The
+-- agent may draft plans, reminders and updates, but clinical communication is
+-- not sent until a named clinician approves the reminder.
+CREATE TABLE IF NOT EXISTS continuity_plans (
+  id                     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  clinic_id              UUID NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+  patient_id             UUID NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+  queue_entry_id         UUID REFERENCES queue_entries(id) ON DELETE SET NULL,
+  status                 VARCHAR NOT NULL DEFAULT 'draft', -- draft | active | completed | cancelled
+  summary                TEXT NOT NULL,
+  discharge_instructions TEXT,
+  created_by             UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_by_name        VARCHAR,
+  approved_by            UUID REFERENCES users(id) ON DELETE SET NULL,
+  approved_by_name       VARCHAR,
+  approved_at            TIMESTAMPTZ,
+  inserted_at            TIMESTAMPTZ DEFAULT NOW(),
+  updated_at             TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS care_obligations (
+  id                         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  plan_id                    UUID NOT NULL REFERENCES continuity_plans(id) ON DELETE CASCADE,
+  clinic_id                  UUID NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+  patient_id                 UUID NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+  kind                       VARCHAR NOT NULL, -- follow_up | medication | observation | lab | referral | check_in
+  title                      VARCHAR NOT NULL,
+  instructions               TEXT,
+  owner_type                 VARCHAR NOT NULL DEFAULT 'team', -- user | team | patient
+  owner_id                   UUID REFERENCES users(id) ON DELETE SET NULL,
+  owner_name                 VARCHAR,
+  due_at                     TIMESTAMPTZ,
+  priority                   VARCHAR NOT NULL DEFAULT 'routine', -- routine | important | urgent
+  status                     VARCHAR NOT NULL DEFAULT 'draft', -- draft | scheduled | waiting_patient | waiting_provider | needs_review | completed | cancelled
+  reminder_channel           VARCHAR,
+  reminder_message           VARCHAR(320),
+  reminder_status            VARCHAR NOT NULL DEFAULT 'not_required', -- not_required | draft | approved | sent | delivered | failed | acknowledged
+  reminder_approved_by       UUID REFERENCES users(id) ON DELETE SET NULL,
+  reminder_approved_by_name  VARCHAR,
+  reminder_approved_at       TIMESTAMPTZ,
+  reminder_sent_at           TIMESTAMPTZ,
+  completion_evidence        JSONB DEFAULT '{}',
+  completed_by               UUID REFERENCES users(id) ON DELETE SET NULL,
+  completed_by_name          VARCHAR,
+  completed_at               TIMESTAMPTZ,
+  fhir_reference             VARCHAR,
+  inserted_at                TIMESTAMPTZ DEFAULT NOW(),
+  updated_at                 TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS patient_updates (
+  id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  obligation_id     UUID NOT NULL REFERENCES care_obligations(id) ON DELETE CASCADE,
+  clinic_id         UUID NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+  patient_id        UUID NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+  channel           VARCHAR NOT NULL DEFAULT 'sms',
+  message           TEXT NOT NULL,
+  classification    VARCHAR NOT NULL DEFAULT 'unknown', -- acknowledgement | missed | red_flag | question | unknown
+  red_flag          BOOLEAN NOT NULL DEFAULT false,
+  evidence          JSONB DEFAULT '{}',
+  recorded_by       UUID REFERENCES users(id) ON DELETE SET NULL,
+  recorded_by_name  VARCHAR,
+  inserted_at       TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS reminder_deliveries (
+  id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  obligation_id    UUID NOT NULL REFERENCES care_obligations(id) ON DELETE CASCADE,
+  clinic_id        UUID NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+  patient_id       UUID NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+  channel          VARCHAR NOT NULL DEFAULT 'sms',
+  destination      VARCHAR,
+  status           VARCHAR NOT NULL DEFAULT 'queued', -- queued | sent | delivered | failed
+  external_id      VARCHAR,
+  simulated        BOOLEAN NOT NULL DEFAULT false,
+  error            TEXT,
+  inserted_at      TIMESTAMPTZ DEFAULT NOW(),
+  updated_at       TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Public follow-up links use an opaque token that is only shown to the
+-- clinician once. Only its SHA-256 hash is stored, so a database read cannot
+-- be used to impersonate a patient. A token accepts one response and expires.
+CREATE TABLE IF NOT EXISTS patient_followup_tokens (
+  id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  obligation_id    UUID NOT NULL REFERENCES care_obligations(id) ON DELETE CASCADE,
+  clinic_id        UUID NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+  patient_id       UUID NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+  token_hash       VARCHAR(64) NOT NULL UNIQUE,
+  expires_at       TIMESTAMPTZ NOT NULL,
+  consumed_at      TIMESTAMPTZ,
+  revoked_at       TIMESTAMPTZ,
+  issued_by        UUID REFERENCES users(id) ON DELETE SET NULL,
+  issued_by_name   VARCHAR,
+  inserted_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_continuity_plans_clinic ON continuity_plans(clinic_id, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_care_obligations_board ON care_obligations(clinic_id, status, due_at);
+CREATE INDEX IF NOT EXISTS idx_care_obligations_patient ON care_obligations(patient_id, inserted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_patient_updates_obligation ON patient_updates(obligation_id, inserted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_reminder_deliveries_obligation ON reminder_deliveries(obligation_id, inserted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_followup_tokens_obligation ON patient_followup_tokens(obligation_id, inserted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_followup_tokens_expiry ON patient_followup_tokens(expires_at) WHERE consumed_at IS NULL AND revoked_at IS NULL;

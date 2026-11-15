@@ -40,3 +40,9 @@ the assisted text workflow. Do not use “accessibility” as a claim without us
 The finalist story is narrower and safer. Voice can still demonstrate local
 open-weights ASR and bilingual access, but it is not allowed to distract from or
 weaken the governed clinical workflow.
+
+ElevenLabs may replace the speech/conversation layer during the pilot, but it
+does not replace telephony transport. Phone calls still require an imported
+carrier number (such as Twilio) or a SIP trunk, and SMS remains a separate
+provider concern. The secure web follow-up channel therefore remains the
+provider-independent baseline.
